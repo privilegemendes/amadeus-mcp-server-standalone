@@ -2,6 +2,56 @@ import { z } from 'zod';
 // Tool to search for flights
 import { amadeus, cachedApiCall, server } from './index.js';
 
+// Timeout wrapper for API calls
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number = 30000,
+  operation: string = 'API call'
+): Promise<T> {
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    setTimeout(() => {
+      reject(new Error(`${operation} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('timed out')) {
+      console.error(`Timeout error in ${operation}:`, error);
+    }
+    throw error;
+  }
+}
+
+// Enhanced API call wrapper with retry and timeout
+async function makeApiCallWithRetry<T>(
+  apiCallFn: () => Promise<T>,
+  operation: string,
+  retries: number = 2,
+  delay: number = 1000,
+  timeoutMs: number = 30000
+): Promise<T> {
+  try {
+    return await withTimeout(apiCallFn(), timeoutMs, operation);
+  } catch (error: any) {
+    // Check if it's a rate limiting error (HTTP 429) or network timeout
+    const isRetryableError = 
+      (error.response && error.response.statusCode === 429) ||
+      (error.message && error.message.includes('timeout')) ||
+      (error.code && ['ECONNRESET', 'ENOTFOUND', 'ETIMEDOUT'].includes(error.code));
+
+    if (isRetryableError && retries > 0) {
+      console.log(`${operation} failed, retrying after ${delay}ms. Retries left: ${retries}`);
+      await new Promise(resolve => setTimeout(resolve, delay));
+      return makeApiCallWithRetry(apiCallFn, operation, retries - 1, delay * 2, timeoutMs);
+    }
+    
+    // If not retryable or out of retries, rethrow
+    throw error;
+  }
+}
+
 // Define interfaces for Amadeus API responses and parameters
 interface FlightParams {
   [key: string]: string | number | boolean | undefined;
@@ -116,6 +166,65 @@ interface PriceAnalysisResponse {
   }>;
 }
 
+// Hotel search parameters
+interface HotelParams {
+  [key: string]: string | number | boolean | undefined;
+  hotelIds: string; // Comma-separated hotel IDs
+  adults: number;
+  children?: number;
+  checkInDate: string;
+  checkOutDate: string;
+  currencyCode?: string;
+  roomQuantity?: number;
+  priceRange?: string;
+  paymentPolicy?: string;
+}
+
+// Hotel offer response structure
+interface HotelOffer {
+  id: string;
+  checkInDate: string;
+  checkOutDate: string;
+  rateCode?: string;
+  room: {
+    type: string;
+    typeEstimated?: {
+      category: string;
+      beds: number;
+      bedType: string;
+    };
+  };
+  guests: {
+    adults: number;
+    children?: number;
+  };
+  price: {
+    currency: string;
+    total: string;
+    base?: string;
+    taxes?: Array<{
+      amount: string;
+      code: string;
+    }>;
+  };
+  policies?: {
+    paymentType: string;
+    cancellation?: {
+      description: {
+        text: string;
+      };
+    };
+  };
+  rateFamilyEstimated?: {
+    code: string;
+    type: string;
+  };
+}
+
+interface HotelOfferResponse {
+  data: HotelOffer[];
+}
+
 server.tool(
   'search-flights',
   'Search for flight offers',
@@ -191,9 +300,13 @@ server.tool(
         }
       }
 
-      const response = (await amadeus.shopping.flightOffersSearch.get(
-        params,
-      )) as FlightOfferResponse;
+      const response = await makeApiCallWithRetry(
+        () => amadeus.shopping.flightOffersSearch.get(params),
+        'Flight search',
+        2, // retries
+        1000, // initial delay
+        25000 // timeout (25 seconds to stay under MCP 30s limit)
+      ) as FlightOfferResponse;
 
       const formattedResults = response.data.map((offer: FlightOffer) => {
         const {
@@ -271,13 +384,25 @@ server.tool(
       };
     } catch (error: unknown) {
       console.error('Error searching flights:', error);
+      
+      // Provide specific error messages for timeout scenarios
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      const isTimeout = errorMessage.includes('timed out') || errorMessage.includes('timeout');
+      const isRateLimit = errorMessage.includes('429') || errorMessage.includes('rate limit');
+      
+      let userFriendlyMessage = `Error searching flights: ${errorMessage}`;
+      
+      if (isTimeout) {
+        userFriendlyMessage = 'Flight search request timed out. The Amadeus API may be experiencing delays. Please try again in a few moments.';
+      } else if (isRateLimit) {
+        userFriendlyMessage = 'Flight search rate limit exceeded. Please wait a moment before trying again.';
+      }
+      
       return {
         content: [
           {
             type: 'text',
-            text: `Error searching flights: ${
-              error instanceof Error ? error.message : 'Unknown error'
-            }`,
+            text: userFriendlyMessage,
           },
         ],
         isError: true,
@@ -416,9 +541,13 @@ server.tool(
         }
       }
 
-      const response = (await amadeus.analytics.itineraryPriceMetrics.get(
-        params,
-      )) as PriceAnalysisResponse;
+      const response = await makeApiCallWithRetry(
+        () => amadeus.analytics.itineraryPriceMetrics.get(params),
+        'Price analysis',
+        2, // retries
+        1000, // initial delay
+        25000 // timeout (25 seconds)
+      ) as PriceAnalysisResponse;
 
       return {
         content: [
@@ -738,9 +867,13 @@ server.tool(
         }
       }
 
-      const response = (await amadeus.shopping.flightDestinations.get(
-        params,
-      )) as FlightInspirationResponse;
+      const response = await makeApiCallWithRetry(
+        () => amadeus.shopping.flightDestinations.get(params),
+        'Flight inspiration',
+        2, // retries
+        1000, // initial delay
+        25000 // timeout (25 seconds)
+      ) as FlightInspirationResponse;
 
       // Format the response for better readability
       const formattedResults = response.data.map((destination) => ({
@@ -838,9 +971,13 @@ server.tool(
         }
       }
 
-      const response = (await amadeus.airport.directDestinations.get(
-        params,
-      )) as AirportRoutesResponse;
+      const response = await makeApiCallWithRetry(
+        () => amadeus.airport.directDestinations.get(params),
+        'Airport routes',
+        2, // retries
+        1000, // initial delay
+        25000 // timeout (25 seconds)
+      ) as AirportRoutesResponse;
 
       // Format the response for better readability
       const formattedResults = response.data.map((route) => ({
@@ -955,9 +1092,13 @@ server.tool(
         }
       }
 
-      const response = (await amadeus.referenceData.locations.airports.get(
-        params,
-      )) as NearestAirportResponse;
+      const response = await makeApiCallWithRetry(
+        () => amadeus.referenceData.locations.airports.get(params),
+        'Nearest airports',
+        2, // retries
+        1000, // initial delay
+        25000 // timeout (25 seconds)
+      ) as NearestAirportResponse;
 
       // Format the response for better readability
       const formattedResults = response.data.map((airport) => ({
@@ -985,6 +1126,136 @@ server.tool(
           {
             type: 'text',
             text: `Error finding nearest airports: ${
+              error instanceof Error ? error.message : 'Unknown error'
+            }`,
+          },
+        ],
+        isError: true,
+      };
+    }
+  },
+);
+
+/**
+ * Tool to search for hotel offers by hotel IDs
+ */
+server.tool(
+  'search-hotel-offers',
+  'Search for hotel offers by hotel IDs',
+  {
+    hotelIds: z
+      .string()
+      .describe('Comma-separated list of hotel IDs (8-character Amadeus hotel codes)'),
+    adults: z
+      .number()
+      .min(1)
+      .max(9)
+      .default(1)
+      .describe('Number of adult guests'),
+    children: z
+      .number()
+      .min(0)
+      .max(9)
+      .optional()
+      .describe('Number of children'),
+    checkInDate: z
+      .string()
+      .describe('Check-in date in YYYY-MM-DD format'),
+    checkOutDate: z
+      .string()
+      .describe('Check-out date in YYYY-MM-DD format'),
+    currencyCode: z
+      .string()
+      .length(3)
+      .default('USD')
+      .describe('Currency code for pricing'),
+    roomQuantity: z
+      .number()
+      .min(1)
+      .max(9)
+      .default(1)
+      .describe('Number of rooms requested'),
+    priceRange: z
+      .string()
+      .optional()
+      .describe('Price range filter (e.g., "1-100")'),
+    paymentPolicy: z
+      .enum(['GUARANTEE', 'DEPOSIT', 'NONE'])
+      .optional()
+      .describe('Payment policy filter'),
+  },
+  async ({
+    hotelIds,
+    adults,
+    children,
+    checkInDate,
+    checkOutDate,
+    currencyCode,
+    roomQuantity,
+    priceRange,
+    paymentPolicy,
+  }) => {
+    try {
+      const params: HotelParams = {
+        hotelIds,
+        adults,
+        children,
+        checkInDate,
+        checkOutDate,
+        currencyCode,
+        roomQuantity,
+        priceRange,
+        paymentPolicy,
+      };
+
+      // Remove undefined values
+      for (const key of Object.keys(params)) {
+        if (params[key] === undefined) {
+          delete params[key];
+        }
+      }
+
+      const response = await makeApiCallWithRetry(
+        () => amadeus.shopping.hotelOffersSearch.get(params),
+        'Hotel offers search',
+        2, // retries
+        1000, // initial delay
+        25000 // timeout (25 seconds)
+      ) as HotelOfferResponse;
+
+      // Format the response
+      const formattedResults = response.data.map((offer: HotelOffer) => {
+        return {
+          offerId: offer.id,
+          checkIn: offer.checkInDate,
+          checkOut: offer.checkOutDate,
+          roomType: offer.room.type,
+          roomCategory: offer.room.typeEstimated?.category,
+          guests: `${offer.guests.adults} adult(s)${offer.guests.children ? `, ${offer.guests.children} child(ren)` : ''}`,
+          price: `${offer.price.total} ${offer.price.currency}`,
+          basePrice: offer.price.base,
+          taxes: offer.price.taxes?.map(tax => `${tax.amount} (${tax.code})`).join(', '),
+          paymentType: offer.policies?.paymentType,
+          cancellation: offer.policies?.cancellation?.description?.text,
+          rateFamily: offer.rateFamilyEstimated?.type,
+        };
+      });
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(formattedResults, null, 2),
+          },
+        ],
+      };
+    } catch (error: unknown) {
+      console.error('Error searching hotel offers:', error);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Error searching hotel offers: ${
               error instanceof Error ? error.message : 'Unknown error'
             }`,
           },
